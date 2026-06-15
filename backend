@@ -1,0 +1,381 @@
+// engine/TradingStrategies.js
+import { calculateTradeLevelsWithSR } from './utils/tradeLevels.js';
+
+export class TradingStrategies {
+  constructor(fetcher, config = {}) {
+    this.fetcher = fetcher;
+    this.config = {
+      riskRewardRatio: config.riskRewardRatio || 2,
+      userMode: config.userMode || 'balanced'
+    };
+  }
+
+  async analyzeAll(symbol = "BTCUSDT", interval = "1h", limit = 250) {
+    const ohlcv = await this.fetcher.getKlines(symbol, interval, limit);
+    const support = Math.min(...ohlcv.slice(-20).map(d => d.low));
+    const resistance = Math.max(...ohlcv.slice(-20).map(d => d.high));
+    const atr = this.calculateATR(ohlcv);
+
+    const levelsConfig = {
+      atr,
+      riskRewardRatio: this.config.riskRewardRatio,
+      userMode: this.config.userMode
+    };
+
+    const results = await Promise.all([
+      this.analyzeRSI(ohlcv, support, resistance, levelsConfig),
+      this.analyzeMACrossover(ohlcv, support, resistance, levelsConfig),
+      this.analyzeBollinger(ohlcv, support, resistance, levelsConfig),
+      this.analyzeMACD(ohlcv, support, resistance, levelsConfig),
+      this.analyzeStochastic(ohlcv, support, resistance, levelsConfig),
+      this.analyzeSupportResistance(ohlcv, support, resistance, levelsConfig),
+      this.analyzeCandlestick(ohlcv, support, resistance, levelsConfig),
+      this.analyzeChartPattern(ohlcv, support, resistance, levelsConfig),
+      this.analyzeOBV(ohlcv, support, resistance, levelsConfig),
+      this.analyzeFibonacci(ohlcv, support, resistance, levelsConfig)
+    ]);
+
+    return {
+      symbol,
+      timestamp: new Date().toISOString(),
+      strategies: results
+    };
+  }
+
+  calculateATR(data, period = 14) {
+    const trs = [];
+    for (let i = 1; i < data.length; i++) {
+      const high = data[i].high;
+      const low = data[i].low;
+      const prevClose = data[i - 1].close;
+      trs.push(Math.max(high - low, Math.abs(high - prevClose), Math.abs(low - prevClose)));
+    }
+    const atr = trs.slice(-period).reduce((a, b) => a + b, 0) / period;
+    return +atr.toFixed(4);
+  }
+  async analyzeRSI(data, support, resistance, levelsConfig) {
+    const closes = data.map(d => d.close);
+    const period = 14;
+    const delta = closes.map((v, i, arr) => (i > 0 ? v - arr[i - 1] : 0));
+    const gains = delta.map(d => (d > 0 ? d : 0));
+    const losses = delta.map(d => (d < 0 ? -d : 0));
+  
+    const avgGain = gains.slice(1, period + 1).reduce((a, b) => a + b, 0) / period;
+    const avgLoss = losses.slice(1, period + 1).reduce((a, b) => a + b, 0) / period;
+  
+    let rs = avgGain / (avgLoss + 1e-10);
+    let rsi = 100 - 100 / (1 + rs);
+  
+    let direction = "HOLD";
+    if (rsi < 30) direction = "LONG";
+    else if (rsi > 70) direction = "SHORT";
+  
+    const price = closes.at(-1);
+    const levels = calculateTradeLevelsWithSR(price, direction, support, resistance, levelsConfig);
+  
+    return {
+      strategy: "RSI",
+      rsi: +rsi.toFixed(2),
+      direction,
+      ...levels
+    };
+  }
+
+  async analyzeMACrossover(data, support, resistance, levelsConfig) {
+    const closes = data.map(d => d.close);
+    const sma = (arr, p) => arr.map((_, i) => i >= p - 1 ? arr.slice(i - p + 1, i + 1).reduce((a, b) => a + b, 0) / p : null);
+    const short = sma(closes, 9);
+    const long = sma(closes, 21);
+    const last = short.length - 1;
+    const direction = short[last - 1] < long[last - 1] && short[last] > long[last] ? "LONG" :
+                      short[last - 1] > long[last - 1] && short[last] < long[last] ? "SHORT" : "HOLD";
+    const price = closes.at(-1);
+    const levels = calculateTradeLevelsWithSR(price, direction, support, resistance, levelsConfig);
+    return { strategy: "MA Crossover", direction, ...levels, metadata: { shortMA: +short[last].toFixed(2), longMA: +long[last].toFixed(2), support, resistance, atr: levelsConfig.atr } };
+  }
+
+  async analyzeBollinger(data, support, resistance, levelsConfig) {
+    const closes = data.map(d => d.close);
+    const period = 20;
+    const ma = (arr, p) => arr.map((_, i) => i >= p - 1 ? arr.slice(i - p + 1, i + 1).reduce((a, b) => a + b, 0) / p : null);
+    const mid = ma(closes, period);
+    const std = mid.map((m, i) => m != null ? Math.sqrt(closes.slice(i - period + 1, i + 1).reduce((a, b) => a + (b - m) ** 2, 0) / period) : null);
+    const upper = mid.map((m, i) => m != null ? m + 2 * std[i] : null);
+    const lower = mid.map((m, i) => m != null ? m - 2 * std[i] : null);
+    const price = closes.at(-1);
+    const direction = price > upper.at(-1) ? "SHORT" : price < lower.at(-1) ? "LONG" : "HOLD";
+    const levels = calculateTradeLevelsWithSR(price, direction, support, resistance, levelsConfig);
+    return { strategy: "Bollinger Bands", direction, ...levels, metadata: { upper: +upper.at(-1).toFixed(2), lower: +lower.at(-1).toFixed(2), support, resistance, atr: levelsConfig.atr } };
+  }
+
+  async analyzeMACD(data, support, resistance, levelsConfig) {
+    const closes = data.map(d => d.close);
+    const ema = (arr, p) => {
+      const k = 2 / (p + 1);
+      const emaArr = [arr.slice(0, p).reduce((a, b) => a + b, 0) / p];
+      for (let i = p; i < arr.length; i++) emaArr.push(arr[i] * k + emaArr[emaArr.length - 1] * (1 - k));
+      return Array(p - 1).fill(null).concat(emaArr);
+    };
+    const ema12 = ema(closes, 12);
+    const ema26 = ema(closes, 26);
+    const macdLine = ema12.map((v, i) => v != null && ema26[i] != null ? v - ema26[i] : null);
+    const signalLine = ema(macdLine.filter(x => x !== null), 9);
+    const macd = macdLine.at(-1);
+    const signal = signalLine.at(-1);
+    const direction = macd > signal ? "LONG" : macd < signal ? "SHORT" : "HOLD";
+    const price = closes.at(-1);
+    const levels = calculateTradeLevelsWithSR(price, direction, support, resistance, levelsConfig);
+    return { strategy: "MACD", direction, ...levels, metadata: { macd: +macd.toFixed(4), signalLine: +signal.toFixed(4), support, resistance, atr: levelsConfig.atr } };
+  }
+
+  async analyzeStochastic(data, support, resistance, levelsConfig) {
+    const period = 14;
+    const recent = data.slice(-period);
+    const high = Math.max(...recent.map(d => d.high));
+    const low = Math.min(...recent.map(d => d.low));
+    const close = data.at(-1).close;
+    const k = ((close - low) / (high - low)) * 100;
+    const direction = k > 80 ? "SHORT" : k < 20 ? "LONG" : "HOLD";
+    const levels = calculateTradeLevelsWithSR(close, direction, support, resistance, levelsConfig);
+    return { strategy: "Stochastic Oscillator", direction, ...levels, metadata: { k: +k.toFixed(2), support, resistance, atr: levelsConfig.atr } };
+  }
+
+  async analyzeSupportResistance(data, support, resistance, levelsConfig) {
+    const price = data.at(-1).close;
+    const direction = price <= support * 1.01 ? "LONG" : price >= resistance * 0.99 ? "SHORT" : "HOLD";
+    const levels = calculateTradeLevelsWithSR(price, direction, support, resistance, levelsConfig);
+    return { strategy: "Support & Resistance", direction, ...levels, metadata: { support, resistance, atr: levelsConfig.atr } };
+  }
+
+  async analyzeCandlestick(data, support, resistance, levelsConfig) {
+    const [prev, cur] = data.slice(-2);
+    let pattern = "None", direction = "HOLD";
+    if (Math.abs(cur.close - cur.open) < (cur.high - cur.low) * 0.1) pattern = "Doji";
+    else if (cur.close > cur.open && prev.close < prev.open && cur.open < prev.close && cur.close > prev.open) {
+      pattern = "Bullish Engulfing"; direction = "LONG";
+    } else if (cur.close < cur.open && prev.close > prev.open && cur.open > prev.close && cur.close < prev.open) {
+      pattern = "Bearish Engulfing"; direction = "SHORT";
+    }
+    const levels = calculateTradeLevelsWithSR(cur.close, direction, support, resistance, levelsConfig);
+    return { strategy: "Candlestick Pattern", direction, ...levels, metadata: { pattern, support, resistance, atr: levelsConfig.atr } };
+  }
+
+  async analyzeChartPattern(data, support, resistance, levelsConfig) {
+    const closes = data.map(d => d.close).slice(-20);
+    const peaks = [], troughs = [];
+    for (let i = 1; i < closes.length - 1; i++) {
+      if (closes[i] > closes[i - 1] && closes[i] > closes[i + 1]) peaks.push(closes[i]);
+      if (closes[i] < closes[i - 1] && closes[i] < closes[i + 1]) troughs.push(closes[i]);
+    }
+    let pattern = "None", direction = "HOLD";
+    if (peaks.length >= 2 && Math.abs(peaks.at(-1) - peaks.at(-2)) / peaks.at(-2) < 0.01) {
+      pattern = "Double Top"; direction = "SHORT";
+    } else if (troughs.length >= 2 && Math.abs(troughs.at(-1) - troughs.at(-2)) / troughs.at(-2) < 0.01) {
+      pattern = "Double Bottom"; direction = "LONG";
+    }
+    const price = closes.at(-1);
+    const levels = calculateTradeLevelsWithSR(price, direction, support, resistance, levelsConfig);
+    return { strategy: "Chart Pattern", direction, ...levels, metadata: { pattern, support, resistance, atr: levelsConfig.atr } };
+  }
+
+  async analyzeOBV(data, support, resistance, levelsConfig) {
+    let obv = 0;
+    const closes = data.map(d => d.close);
+    const volumes = data.map(d => d.volume);
+    for (let i = 1; i < closes.length; i++) {
+      if (closes[i] > closes[i - 1]) obv += volumes[i];
+      else if (closes[i] < closes[i - 1]) obv -= volumes[i];
+    }
+    const trend = closes.at(-1) - closes.at(-6);
+    const direction = obv > 0 && trend <= 0 ? "LONG" : obv < 0 && trend >= 0 ? "SHORT" : "HOLD";
+    const price = closes.at(-1);
+    const levels = calculateTradeLevelsWithSR(price, direction, support, resistance, levelsConfig);
+    return { strategy: "On Balance Volume", direction, ...levels, metadata: { obv: +obv.toFixed(2), support, resistance, atr: levelsConfig.atr } };
+  }
+
+  async analyzeFibonacci(data, support, resistance, levelsConfig) {
+    const closes = data.map(d => d.close).slice(-50);
+    const high = Math.max(...closes);
+    const low = Math.min(...closes);
+    const current = closes.at(-1);
+    const levelsMap = {
+      "0.236": high - (high - low) * 0.236,
+      "0.382": high - (high - low) * 0.382,
+      "0.5": high - (high - low) * 0.5,
+      "0.618": high - (high - low) * 0.618
+    };
+    let direction = "HOLD";
+    for (let k in levelsMap) {
+      if (Math.abs(current - levelsMap[k]) / current < 0.005) {
+        direction = current > levelsMap[k] ? "LONG" : "SHORT";
+        break;
+      }
+    }
+    const levels = calculateTradeLevelsWithSR(current, direction, support, resistance, levelsConfig);
+    return { strategy: "Fibonacci Retracement", direction, ...levels, metadata: { levels: Object.fromEntries(Object.entries(levelsMap).map(([k, v]) => [k, +v.toFixed(2)])), support, resistance, atr: levelsConfig.atr } };
+  }
+}
+
+
+// fetcher/BinanceFetcher.js
+export class BinanceFetcher {
+  async getKlines(symbol, interval = '1h', limit = 250) {
+    const res = await fetch(`https://api.binance.com/api/v3/klines?symbol=${symbol}&interval=${interval}&limit=${limit}`);
+    const raw = await res.json();
+    return raw.map(([time, open, high, low, close, volume]) => ({
+      time: +time,
+      open: +open,
+      high: +high,
+      low: +low,
+      close: +close,
+      volume: +volume
+    }));
+  }
+}
+
+
+// utils/tradeLevels.js
+export function calculateTradeLevelsWithSR(price, direction, support, resistance, options = {}) {
+  const { atr = null, riskRewardRatio = 2, userMode = 'balanced' } = options;
+  let entry = price;
+  let entryType = 'Market';
+  let tp1, tp2, sl;
+
+  if (userMode === 'conservative' && direction !== 'HOLD') {
+    if (direction === 'LONG' && price > support) {
+      entry = support;
+      entryType = 'Limit';
+    } else if (direction === 'SHORT' && price < resistance) {
+      entry = resistance;
+      entryType = 'Limit';
+    }
+  }
+
+  if (atr && direction !== 'HOLD') {
+    if (direction === 'LONG') {
+      sl = +(entry - atr).toFixed(4);
+      tp1 = +(entry + atr * riskRewardRatio * 0.5).toFixed(4);
+      tp2 = +(entry + atr * riskRewardRatio).toFixed(4);
+    } else if (direction === 'SHORT') {
+      sl = +(entry + atr).toFixed(4);
+      tp1 = +(entry - atr * riskRewardRatio * 0.5).toFixed(4);
+      tp2 = +(entry - atr * riskRewardRatio).toFixed(4);
+    }
+  } else if (direction !== 'HOLD') {
+    if (direction === 'LONG') {
+      tp1 = +(resistance * 0.985).toFixed(4);
+      tp2 = +(resistance * 0.995).toFixed(4);
+      sl = +(support * 0.985).toFixed(4);
+    } else if (direction === 'SHORT') {
+      tp1 = +(support * 1.015).toFixed(4);
+      tp2 = +(support * 1.025).toFixed(4);
+      sl = +(resistance * 1.015).toFixed(4);
+    }
+  } else {
+    entry = null;
+    tp1 = null;
+    tp2 = null;
+    sl = null;
+    entryType = null;
+  }
+
+  return {
+    entry: entry ? +entry.toFixed(4) : null,
+    tp1,
+    tp2,
+    sl,
+    entryType
+  };
+}
+
+
+// engine/FundamentalAnalysis.js
+export class FundamentalAnalysis {
+  constructor(apiKey) {
+    this.apiKey = apiKey;
+  }
+
+  async fetchNews(symbol) {
+    const res = await fetch(`https://cryptopanic.com/api/v1/posts/?auth_token=${this.apiKey}&currencies=${symbol.toLowerCase()}&public=true`);
+    const json = await res.json();
+    return json.results.slice(0, 5).map(post => ({
+      title: post.title,
+      url: post.url,
+      published_at: post.published_at
+    }));
+  }
+}
+
+
+
+// engine/AITradeReporter.js
+export class AITradeReporter {
+  private apiKey;
+  constructor(apiKey) {
+    this.apiKey = apiKey;
+  }
+
+  async generateReport(symbol, strategies, news) {
+    const prompt = `You are an expert crypto analyst. Analyze the following strategies and recent news to suggest if ${symbol} should be LONG, SHORT, or HOLD.
+
+Strategies:
+${JSON.stringify(strategies, null, 2)}
+
+News:
+${JSON.stringify(news, null, 2)}
+
+Return a JSON with:
+- decision: (LONG | SHORT | HOLD)
+- summary: short paragraph
+- entryType, entry, tp1, tp2, sl
+- confidenceScore: 0-100
+- any extra notes`;
+
+    const res = await fetch("https://api.openai.com/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        "Authorization": `Bearer ${this.apiKey}`,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        model: "gpt-4-turbo",
+        messages: [
+          { role: "system", content: "You are a crypto market analyst." },
+          { role: "user", content: prompt }
+        ]
+      })
+    });
+
+    const json = await res.json();
+    const rawText = json.choices[0].message.content;
+    const cleaned = rawText.replace(/```(?:json)?/g, '').trim();
+
+    try {
+      return JSON.parse(cleaned);
+    } catch (e) {
+      console.error("AI response parsing failed. Raw content:", rawText);
+      throw new Error("Failed to parse AI response. Check formatting.");
+    }
+  }
+}
+
+
+// engine/TradeDecisionEngine.js
+import { FundamentalAnalysis } from './FundamentalAnalysis.js';
+import { AITradeReporter } from './AITradeReporter.js';
+import { TradingStrategies } from './TradingStrategies.js';
+
+export class TradeDecisionEngine {
+  constructor({ fetcher, cryptoNewsApiKey, openaiApiKey }) {
+    this.strategies = new TradingStrategies(fetcher);
+    this.fundamental = new FundamentalAnalysis(cryptoNewsApiKey);
+    this.reporter = new AITradeReporter(openaiApiKey);
+  }
+
+  async analyze(symbol) {
+    const strategies = await this.strategies.analyzeAll(symbol);
+    const news = await this.fundamental.fetchNews(symbol);
+    const ai = await this.reporter.generateReport(symbol, strategies.strategies, news);
+    return { symbol, timestamp: new Date().toISOString(), strategies: strategies.strategies, news, ai };
+  }
+}
