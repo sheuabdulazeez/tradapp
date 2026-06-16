@@ -105,7 +105,19 @@ export class SymbolDiscoveryService {
       "AUDUSD",
       "USDCAD",
       "NZDUSD",
-      "EURGBP"
+      "EURGBP",
+      "EURJPY",
+      "GBPJPY",
+      "AUDJPY",
+      "CADJPY",
+      "CHFJPY",
+      "NZDJPY",
+      "EURCHF",
+      "EURCAD",
+      "EURAUD",
+      "GBPAUD",
+      "GBPCAD",
+      "AUDCAD"
     ];
     const results: MarketSymbol[] = [];
     for (let index = 0; index < pairs.length; index += 2) {

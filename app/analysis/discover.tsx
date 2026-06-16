@@ -126,7 +126,7 @@ export default function AnalysisHomeScreen() {
   };
 
   const findTradeOpportunities = async () => {
-    const maximumCandidates = platform === "forex" ? 8 : 50;
+    const maximumCandidates = platform === "forex" ? 20 : 50;
     const targetTrades = 5;
     const concurrentAnalyses = 2;
     setBatchLoading(true);
@@ -337,7 +337,7 @@ export default function AnalysisHomeScreen() {
           </TouchableOpacity>
           <Text style={styles.actionHint}>
             {platform === "forex"
-              ? "Searches 8 liquid Forex majors and crosses. Other pairs can be analyzed manually."
+              ? "Searches 20 liquid Forex majors and crosses. Other pairs can be analyzed manually."
               : "Searches up to 50 liquid Bybit markets and stops after finding 5 matching opportunities."}
           </Text>
         </>
